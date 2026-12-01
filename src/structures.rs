@@ -46,7 +46,13 @@ pub struct Task {
     pub status: TaskStatus,
     pub status_description: String,
     pub error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_secs: Option<u64>,
 
     pub result_filename: Option<String>,
     pub content_size: Option<u64>,
+    #[serde(skip)]
+    pub(crate) artifact: Option<std::sync::Arc<crate::disk::ArchiveArtifact>>,
 }

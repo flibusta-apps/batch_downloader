@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::disk::TempBook;
 use base64::{engine::general_purpose, Engine};
 use reqwest::StatusCode;
 use smartstring::alias::String as SmartString;
@@ -60,27 +61,29 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
 }
 
-/// True when the error is a (retries exhausted) TFCS rate limit.
-pub fn is_rate_limited(err: &(dyn std::error::Error + 'static)) -> bool {
-    matches!(
-        err.downcast_ref::<cache_client::CacheClientError>(),
-        Some(cache_client::CacheClientError::RateLimited(_))
-    )
+/// Details when the error is a (retries exhausted) TFCS rate limit.
+pub fn rate_limit<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a cache_client::RateLimitError> {
+    match err.downcast_ref::<cache_client::CacheClientError>() {
+        Some(cache_client::CacheClientError::RateLimited(limit)) => Some(limit),
+        _ => None,
+    }
 }
 
-pub async fn download(
+pub(crate) async fn download(
     book_id: u64,
     file_type: SmartString,
     user_id: Option<i64>,
     normalized: bool,
-) -> Result<(std::fs::File, String), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(TempBook, String), Box<dyn std::error::Error + Send + Sync>> {
     let request = cache_client::cache_download_request(book_id, &file_type, user_id, normalized)?;
     download_request(request).await
 }
 
 async fn download_request(
     request: reqwest::Request,
-) -> Result<(std::fs::File, String), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(TempBook, String), Box<dyn std::error::Error + Send + Sync>> {
     for attempt in 1..=cache_client::MAX_RETRIES {
         let response = cache_client::call_with_retry(
             request
@@ -129,7 +132,7 @@ async fn download_request(
             }
         };
 
-        return Ok((output_file.0, filename));
+        return Ok((output_file, filename));
     }
     unreachable!("bounded retry loop always returns on the last attempt")
 }
@@ -174,11 +177,36 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nx-filename-b64: Ym9vay5mYjI=\r\nConnection: close\r\n\r\nbad",
             "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nx-filename-b64: Ym9vay5mYjI=\r\nConnection: close\r\n\r\ngood",
         ]).await;
-        let (mut file, filename) = super::download_request(request).await.unwrap();
+        let (mut book, filename) = super::download_request(request).await.unwrap();
         let mut body = String::new();
-        file.read_to_string(&mut body).unwrap();
+        book.file.read_to_string(&mut body).unwrap();
         assert_eq!(body, "good");
         assert_eq!(filename, "book.fb2");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_html_keeps_header_filename() {
+        let (request, server) = serve_responses(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nx-filename-b64: Ym9vay5odG1s\r\nConnection: close\r\n\r\n<p>",
+        ]).await;
+        assert_eq!(
+            super::download_request(request).await.unwrap().1,
+            "book.html"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_book_is_not_retried() {
+        let (request, server) = serve_responses(vec![
+            "HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\nx-filename-b64: Ym9vay5odG1s\r\nConnection: close\r\n\r\n",
+        ]).await;
+        let error = super::download_request(request).await.unwrap_err();
+        assert!(matches!(
+            crate::disk::quota_error(&*error),
+            Some(crate::disk::QuotaError::Book(_))
+        ));
         server.await.unwrap();
     }
 
