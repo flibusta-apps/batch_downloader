@@ -55,6 +55,10 @@ pub struct Config {
     /// Maximum number of tasks waiting for a free slot before new requests
     /// are rejected with 503.
     pub max_queued_tasks: usize,
+    pub max_book_bytes: u64,
+    pub max_books_per_task: usize,
+    pub max_archive_bytes: u64,
+    pub disk_budget_bytes: u64,
 
     /// Dedicated directory for archive files.
     pub data_dir: PathBuf,
@@ -84,6 +88,10 @@ impl Config {
 
             max_concurrent_tasks: get_number("MAX_CONCURRENT_TASKS", 4usize, 1),
             max_queued_tasks: get_number("MAX_QUEUED_TASKS", 32usize, 0),
+            max_book_bytes: get_number("MAX_BOOK_BYTES", 128u64 << 20, 1),
+            max_books_per_task: get_number("MAX_BOOKS_PER_TASK", 1000usize, 1),
+            max_archive_bytes: get_number("MAX_ARCHIVE_BYTES", 2u64 << 30, 1),
+            disk_budget_bytes: get_number("DISK_BUDGET_BYTES", 16u64 << 30, 1),
 
             data_dir: std::env::var("DATA_DIR")
                 .map(PathBuf::from)

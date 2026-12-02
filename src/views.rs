@@ -10,7 +10,8 @@ use axum::{
     Json, Router,
 };
 use axum_prometheus::PrometheusMetricLayer;
-use moka::{future::Cache, notification::RemovalCause};
+use futures_util::StreamExt;
+use moka::future::Cache;
 use once_cell::sync::Lazy;
 use subtle::ConstantTimeEq;
 use tokio::{fs::File, sync::Mutex};
@@ -43,17 +44,6 @@ pub static TASK_RESULTS: Lazy<Cache<String, Task>> = Lazy::new(|| {
         .time_to_idle(Duration::from_secs(3 * 60 * 60))
         .time_to_live(TASK_RESULT_TTL)
         .max_capacity(2048)
-        .async_eviction_listener(|_key, value: Task, reason| {
-            Box::pin(async move {
-                if reason == RemovalCause::Replaced {
-                    return;
-                }
-
-                if value.status == TaskStatus::Complete {
-                    let _ = tokio::fs::remove_file(archive_path(&value.id)).await;
-                }
-            })
-        })
         .build()
 });
 
@@ -108,57 +98,29 @@ pub async fn run_cache_maintenance() {
     DEDUP_INDEX.run_pending_tasks().await;
 }
 
-/// Removes orphaned archive files left in the dedicated data directory by a
-/// previous process run (task state lives only in memory). Only the
-/// application's own directory is touched.
-pub async fn cleanup_stale_archives() {
-    let dir = &CONFIG.data_dir;
+/// Task state is in memory; only the service's token and token.part files
+/// are orphaned at boot. Fail startup if they cannot be removed so the disk
+/// budget never begins with unaccounted artifacts.
+pub async fn cleanup_stale_archives() -> std::io::Result<()> {
+    cleanup_stale_archives_in(&CONFIG.data_dir).await
+}
 
-    if let Err(err) = tokio::fs::create_dir_all(dir).await {
-        tracing::warn!(
-            "cleanup_stale_archives: failed to create {}: {err}",
-            dir.display()
-        );
-        return;
-    }
-
-    let mut entries = match tokio::fs::read_dir(dir).await {
-        Ok(entries) => entries,
-        Err(err) => {
-            tracing::warn!(
-                "cleanup_stale_archives: failed to read {}: {err}",
-                dir.display()
-            );
-            return;
-        }
-    };
-
-    loop {
-        let entry = match entries.next_entry().await {
-            Ok(Some(entry)) => entry,
-            Ok(None) => break,
-            Err(err) => {
-                tracing::warn!("cleanup_stale_archives: failed to read entry: {err}");
-                continue;
-            }
-        };
-
-        let is_file = entry
-            .file_type()
-            .await
-            .map(|t| t.is_file())
-            .unwrap_or(false);
-        if !is_file || entry.file_name() == ".instance.lock" {
-            continue;
-        }
-
-        if let Err(err) = tokio::fs::remove_file(entry.path()).await {
-            tracing::warn!(
-                "cleanup_stale_archives: failed to remove stale archive {}: {err}",
-                entry.path().display()
-            );
+async fn cleanup_stale_archives_in(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let token = name.strip_suffix(".part").unwrap_or(name);
+        if token.len() == 32
+            && token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && entry.file_type().await?.is_file()
+        {
+            tokio::fs::remove_file(entry.path()).await?;
         }
     }
+    Ok(())
 }
 
 async fn create_archive_task(
@@ -270,7 +232,13 @@ async fn download(Path(task_id): Path<String>) -> impl IntoResponse {
 
     let filename = task.result_filename.as_deref().unwrap_or("archive.zip");
 
-    let mut response = Body::from_stream(ReaderStream::new(file)).into_response();
+    let artifact = task.artifact;
+    let mut response = Body::from_stream(ReaderStream::new(file).map(move |chunk| {
+        // Own the lease for the lifetime of the response, even after eviction.
+        let _ = &artifact;
+        chunk
+    }))
+    .into_response();
     let headers = response.headers_mut();
     headers.insert(
         http::header::CONTENT_TYPE,
@@ -378,6 +346,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_removes_only_regular_archive_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        let partial = format!("{token}.part");
+        let unrelated = [
+            ".instance.lock",
+            "notes.txt",
+            "other.part",
+            "0123456789abcdef0123456789abcdef.zip",
+        ];
+        for name in unrelated.iter().copied().chain([token, &partial]) {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let symlink = dir.path().join("fedcba9876543210fedcba9876543210.part");
+        std::os::unix::fs::symlink("notes.txt", &symlink).unwrap();
+        cleanup_stale_archives_in(dir.path()).await.unwrap();
+        assert!(!dir.path().join(token).exists());
+        assert!(!dir.path().join(partial).exists());
+        assert!(std::fs::symlink_metadata(symlink)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        for name in unrelated {
+            assert!(dir.path().join(name).exists());
+        }
+    }
+
+    #[tokio::test]
     async fn create_archive_task_reuses_existing_non_failed_task_via_dedup_index() {
         ensure_test_env();
         let data = sample_task_data(424242);
@@ -389,8 +385,11 @@ mod tests {
             status: TaskStatus::InProgress,
             status_description: "Подготовка".into(),
             error_message: None,
+            error_code: None,
+            retry_after_secs: None,
             result_filename: None,
             content_size: None,
+            artifact: None,
         })
         .await;
         DEDUP_INDEX
@@ -415,8 +414,11 @@ mod tests {
             status: TaskStatus::InProgress,
             status_description: "queued".into(),
             error_message: None,
+            error_code: None,
+            retry_after_secs: None,
             result_filename: None,
             content_size: None,
+            artifact: None,
         })
         .await;
         ACTIVE_DEDUP.lock().await.insert(key.clone(), token.clone());
@@ -428,8 +430,11 @@ mod tests {
             status: TaskStatus::Failed,
             status_description: "failed".into(),
             error_message: None,
+            error_code: None,
+            retry_after_secs: None,
             result_filename: None,
             content_size: None,
+            artifact: None,
         })
         .await;
         assert!(!ACTIVE_DEDUP.lock().await.contains_key(&key));
@@ -470,8 +475,11 @@ mod tests {
             status: TaskStatus::InProgress,
             status_description: "x".into(),
             error_message: None,
+            error_code: None,
+            retry_after_secs: None,
             result_filename: None,
             content_size: None,
+            artifact: None,
         })
         .await;
         run_cache_maintenance().await;
@@ -485,8 +493,11 @@ mod tests {
             status: TaskStatus::Failed,
             status_description: "x".into(),
             error_message: None,
+            error_code: None,
+            retry_after_secs: None,
             result_filename: None,
             content_size: None,
+            artifact: None,
         })
         .await;
         assert_eq!(get_task(&token).await.unwrap().status, TaskStatus::Failed);
@@ -516,8 +527,11 @@ mod tests {
             status: TaskStatus::InProgress,
             status_description: "working".into(),
             error_message: None,
+            error_code: None,
+            retry_after_secs: None,
             result_filename: None,
             content_size: None,
+            artifact: None,
         })
         .await;
 
@@ -545,8 +559,11 @@ mod tests {
             status: TaskStatus::Complete,
             status_description: "done".into(),
             error_message: None,
+            error_code: None,
+            retry_after_secs: None,
             result_filename: Some("archive.zip".into()),
             content_size: Some(9),
+            artifact: None,
         })
         .await;
 

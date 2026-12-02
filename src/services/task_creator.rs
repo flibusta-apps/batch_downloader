@@ -3,7 +3,6 @@ use std::{
     fs::File,
     future::Future,
     io::{BufWriter, Read, Write},
-    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
@@ -24,8 +23,9 @@ use zip::write::FileOptions;
 
 use crate::{
     config::{archive_path, partial_archive_path, CONFIG},
+    disk::{quota_error, ArchiveArtifact, LimitedWriter, QuotaError, TempBook},
     services::{
-        downloader::{download, is_rate_limited},
+        downloader::{download, rate_limit},
         utils::get_filename,
     },
     structures::{CreateTask, ObjectType, Task, TaskStatus},
@@ -99,33 +99,6 @@ impl TaskCtx {
     }
 }
 
-/// Removes the listed files on drop unless disarmed. Covers failure,
-/// timeout (future dropped) and panic paths.
-struct FileGuard {
-    paths: Vec<PathBuf>,
-    armed: bool,
-}
-
-impl FileGuard {
-    fn new(paths: Vec<PathBuf>) -> Self {
-        Self { paths, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for FileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            for path in &self.paths {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
-}
-
 pub async fn get_books<Fut>(
     object_id: u32,
     allowed_langs: SmallVec<[SmartString; 3]>,
@@ -135,39 +108,49 @@ pub async fn get_books<Fut>(
 where
     Fut: std::future::Future<Output = Result<Page<Book>, Box<dyn std::error::Error + Send + Sync>>>,
 {
-    let mut result: Vec<Book> = vec![];
-
-    let first_page = books_getter(object_id, 1, allowed_langs.clone()).await?;
-
-    result.extend(first_page.items);
-
-    let page_count = first_page.pages;
-
-    for current_page in 2..=page_count {
-        let page = books_getter(object_id, current_page, allowed_langs.clone()).await?;
-        result.extend(page.items);
+    let mut result = Vec::new();
+    let max = CONFIG.max_books_per_task;
+    let mut current_page = 1;
+    let mut page = books_getter(object_id, current_page, allowed_langs.clone()).await?;
+    let page_count = page.pages;
+    let format = file_format.to_string();
+    loop {
+        for book in page
+            .items
+            .into_iter()
+            .filter(|b| b.available_types.contains(&format))
+        {
+            if result.len() == max {
+                return Err(QuotaError::Books(max).into());
+            }
+            result.push(book);
+        }
+        if current_page >= page_count {
+            break;
+        }
+        current_page += 1;
+        page = books_getter(object_id, current_page, allowed_langs.clone()).await?;
     }
-
-    let result = result
-        .iter()
-        .filter(|book| book.available_types.contains(&file_format.to_string()))
-        .cloned()
-        .collect();
 
     Ok(result)
 }
 
 pub async fn set_task_error(token: String, error_message: String) {
-    let task = Task {
-        id: token.clone(),
+    put_task(failed_task(token, error_message, None)).await;
+}
+
+fn failed_task(token: String, error_message: String, retry_after_secs: Option<u64>) -> Task {
+    Task {
+        id: token,
         status: TaskStatus::Failed,
         status_description: "Ошибка!".to_string(),
         error_message: Some(error_message),
+        error_code: retry_after_secs.map(|_| "rate_limited".into()),
+        retry_after_secs,
         result_filename: None,
         content_size: None,
-    };
-
-    put_task(task).await;
+        artifact: None,
+    }
 }
 
 /// Updates the human-readable status of a running task and records progress
@@ -180,8 +163,11 @@ pub async fn set_progress_description(ctx: &TaskCtx, description: String) {
         status: TaskStatus::InProgress,
         status_description: description,
         error_message: None,
+        error_code: None,
+        retry_after_secs: None,
         result_filename: None,
         content_size: None,
+        artifact: None,
     };
 
     put_task(task).await;
@@ -189,18 +175,20 @@ pub async fn set_progress_description(ctx: &TaskCtx, description: String) {
 
 struct WriterItem {
     book_id: u64,
-    file: File,
+    book: TempBook,
     filename: String,
 }
 
 struct WriteSummary {
     files: usize,
+    size: u64,
 }
 
 pub struct ArchiveSummary {
     pub written: usize,
     pub skipped: usize,
     pub total: usize,
+    size: u64,
 }
 
 /// Returns a zip entry name not yet in `used`. On collision the book id is
@@ -226,11 +214,17 @@ fn unique_name(used: &mut HashSet<String>, name: &str, book_id: u64) -> String {
 
 /// Blocking archive writer; runs inside `spawn_blocking`.
 fn write_archive(
-    path: &Path,
+    artifact: Arc<ArchiveArtifact>,
     mut rx: mpsc::Receiver<WriterItem>,
     cancelled: &AtomicBool,
+    max: u64,
 ) -> Result<WriteSummary, Box<dyn std::error::Error + Send + Sync>> {
-    let output = BufWriter::new(File::create(path)?);
+    let output = LimitedWriter {
+        inner: BufWriter::new(File::create(&artifact.partial)?),
+        max,
+        high_water: 0,
+        artifact,
+    };
     let mut archive = zip::ZipWriter::new(output);
 
     let options: FileOptions<()> = FileOptions::default()
@@ -250,7 +244,7 @@ fn write_archive(
             if cancelled.load(Ordering::Relaxed) {
                 return Err("archive cancelled".into());
             }
-            let count = item.file.read(&mut buffer)?;
+            let count = item.book.file.read(&mut buffer)?;
             if count == 0 {
                 break;
             }
@@ -264,27 +258,29 @@ fn write_archive(
     }
     let mut inner = archive.finish()?;
     inner.flush()?;
-    inner.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    let file = inner.inner.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    let size = file.metadata()?.len();
+    inner.artifact.shrink_to(size);
 
-    Ok(WriteSummary { files })
+    Ok(WriteSummary { files, size })
 }
 
 /// Downloads books (bounded parallelism, results kept in request order) and
 /// hands them over to a blocking writer thread that builds the zip at
 /// `output`.
-pub async fn create_archive(
+async fn create_archive(
     ctx: &TaskCtx,
     books: Vec<Book>,
     file_format: SmartString,
     user_id: Option<i64>,
     normalized: bool,
-    output: &Path,
+    artifact: Arc<ArchiveArtifact>,
 ) -> Result<ArchiveSummary, Box<dyn std::error::Error + Send + Sync>> {
     let (tx, rx) = mpsc::channel::<WriterItem>(2);
-    let path = output.to_path_buf();
     let cancelled = ctx.cancelled.clone();
     *ctx.writer.lock().await = Some(tokio::task::spawn_blocking(move || {
-        write_archive(&path, rx, &cancelled)
+        write_archive(artifact, rx, &cancelled, CONFIG.max_archive_bytes)
     }));
 
     let total = books.len();
@@ -310,10 +306,10 @@ pub async fn create_archive(
             done += 1;
 
             match result {
-                Ok((file, filename)) => {
+                Ok((book, filename)) => {
                     let item = WriterItem {
                         book_id,
-                        file,
+                        book,
                         filename,
                     };
                     if tx.send(item).await.is_err() {
@@ -322,9 +318,9 @@ pub async fn create_archive(
                     }
                 }
                 Err(err) => {
-                    // Rate limiting (after retries) aborts the whole task;
+                    // Rate limiting and quota failures abort the whole task;
                     // other errors skip just this book (and are counted).
-                    if is_rate_limited(&*err) {
+                    if rate_limit(&*err).is_some() || quota_error(&*err).is_some() {
                         fatal = Some(err);
                         break;
                     }
@@ -345,11 +341,10 @@ pub async fn create_archive(
     let mut writer = ctx.writer.lock().await;
     let result = writer.as_mut().expect("writer registered").await;
     writer.take();
-    let summary = result.map_err(|e| format!("archive writer task failed: {e}"))??;
-
     if let Some(err) = fatal {
         return Err(err);
     }
+    let summary = result.map_err(|e| format!("archive writer task failed: {e}"))??;
     if writer_gone {
         return Err("archive writer stopped unexpectedly".into());
     }
@@ -358,6 +353,7 @@ pub async fn create_archive(
         written: summary.files,
         skipped,
         total,
+        size: summary.size,
     })
 }
 
@@ -400,7 +396,9 @@ pub async fn run_archive_task(ctx: TaskCtx, data: CreateTask) {
     let books = match books {
         Ok(v) => v,
         Err(err) => {
-            set_task_error(token, "Failed getting books!".to_string()).await;
+            let message = quota_error(&*err)
+                .map_or_else(|| "Failed getting books!".into(), |e| e.to_string());
+            set_task_error(token, message).await;
             log::error!("{}", err);
             return;
         }
@@ -429,9 +427,10 @@ pub async fn run_archive_task(ctx: TaskCtx, data: CreateTask) {
 
     set_progress_description(&ctx, "Сборка архива...".to_string()).await;
 
-    let part = partial_archive_path(&token);
-    let target = archive_path(&token);
-    let mut guard = FileGuard::new(vec![part.clone(), target.clone()]);
+    let artifact = Arc::new(ArchiveArtifact::new(
+        partial_archive_path(&token),
+        archive_path(&token),
+    ));
 
     let summary = match create_archive(
         &ctx,
@@ -439,13 +438,24 @@ pub async fn run_archive_task(ctx: TaskCtx, data: CreateTask) {
         data.file_format,
         data.user_id,
         data.normalized,
-        &part,
+        artifact.clone(),
     )
     .await
     {
         Ok(v) => v,
         Err(err) => {
-            set_task_error(token, "Failed downloading books!".to_string()).await;
+            if let Some(limit) = rate_limit(&*err) {
+                put_task(failed_task(
+                    token,
+                    limit.to_string(),
+                    Some(limit.retry_after_secs),
+                ))
+                .await;
+            } else {
+                let message = quota_error(&*err)
+                    .map_or_else(|| "Failed downloading books!".into(), |e| e.to_string());
+                set_task_error(token, message).await;
+            }
             log::error!("{}", err);
             return;
         }
@@ -456,20 +466,16 @@ pub async fn run_archive_task(ctx: TaskCtx, data: CreateTask) {
         return;
     }
 
-    if let Err(err) = tokio::fs::rename(&part, &target).await {
+    let publish = artifact.clone();
+    if let Err(err) =
+        tokio::task::spawn_blocking(move || std::fs::rename(&publish.partial, &publish.result))
+            .await
+            .expect("archive rename task panicked")
+    {
         set_task_error(token, "Failed saving archive!".to_string()).await;
         log::error!("{}", err);
         return;
     }
-
-    let size = match tokio::fs::metadata(&target).await {
-        Ok(v) => v.len(),
-        Err(err) => {
-            set_task_error(token, "Failed getting archive metadata!".to_string()).await;
-            log::error!("{}", err);
-            return;
-        }
-    };
 
     let status_description = if summary.skipped > 0 {
         format!(
@@ -485,12 +491,13 @@ pub async fn run_archive_task(ctx: TaskCtx, data: CreateTask) {
         status: TaskStatus::Complete,
         status_description,
         error_message: None,
+        error_code: None,
+        retry_after_secs: None,
         result_filename: Some(final_filename),
-        content_size: Some(size),
+        content_size: Some(summary.size),
+        artifact: Some(artifact),
     })
     .await;
-
-    guard.disarm();
 }
 
 #[derive(Debug, PartialEq)]
@@ -578,8 +585,11 @@ where
         }
         .to_string(),
         error_message: None,
+        error_code: None,
+        retry_after_secs: None,
         result_filename: None,
         content_size: None,
+        artifact: None,
     };
 
     put_task(task.clone()).await;
@@ -623,12 +633,10 @@ where
                     LimitReason::Idle => "Task timed out (no progress)",
                     LimitReason::MaxDuration => "Task timed out",
                 };
-                let _ = tokio::fs::remove_file(partial_archive_path(&token)).await;
                 set_task_error(token, msg.to_string()).await;
             }
             Err(err) => {
                 log::error!("task panicked: {err}");
-                let _ = tokio::fs::remove_file(partial_archive_path(&token)).await;
                 set_task_error(token, "Internal error".to_string()).await;
             }
         }
@@ -642,6 +650,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_support::ensure_test_env;
     use std::io::Read;
 
     #[test]
@@ -662,6 +671,7 @@ mod tests {
 
     #[test]
     fn write_archive_keeps_colliding_files() {
+        ensure_test_env();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.zip");
         let (tx, rx) = mpsc::channel(4);
@@ -672,14 +682,18 @@ mod tests {
             std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).unwrap();
             tx.blocking_send(WriterItem {
                 book_id: id,
-                file: f,
+                book: TempBook {
+                    file: f,
+                    lease: Default::default(),
+                },
                 filename: "same.fb2".into(),
             })
             .unwrap();
         }
         drop(tx);
 
-        let summary = write_archive(&out, rx, &AtomicBool::new(false))
+        let artifact = Arc::new(ArchiveArtifact::new(out.clone(), dir.path().join("result")));
+        let summary = write_archive(artifact.clone(), rx, &AtomicBool::new(false), 4096)
             .ok()
             .unwrap();
         assert_eq!(summary.files, 2);
@@ -704,34 +718,54 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         tx.blocking_send(WriterItem {
             book_id: 1,
-            file: tempfile::tempfile().unwrap(),
+            book: TempBook {
+                file: tempfile::tempfile().unwrap(),
+                lease: Default::default(),
+            },
             filename: "book.fb2".into(),
         })
         .unwrap();
         drop(tx);
         assert!(write_archive(
-            &dir.path().join("cancelled.zip"),
+            Arc::new(ArchiveArtifact::new(
+                dir.path().join("cancelled.zip"),
+                dir.path().join("result")
+            )),
             rx,
-            &AtomicBool::new(true)
+            &AtomicBool::new(true),
+            4096,
         )
         .is_err());
     }
 
     #[test]
-    fn guard_removes_files_unless_disarmed() {
+    fn archive_limit_includes_central_directory() {
+        ensure_test_env();
         let dir = tempfile::tempdir().unwrap();
-        let a = dir.path().join("a");
-        let b = dir.path().join("b");
-        std::fs::write(&a, b"x").unwrap();
-        std::fs::write(&b, b"x").unwrap();
+        let path = dir.path().join("partial");
+        let artifact = Arc::new(ArchiveArtifact::new(
+            path.clone(),
+            dir.path().join("result"),
+        ));
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+        let err = write_archive(artifact, rx, &AtomicBool::new(false), 10)
+            .err()
+            .unwrap();
+        assert!(matches!(quota_error(&*err), Some(QuotaError::Archive(10))));
+        assert!(!path.exists());
+    }
 
-        drop(FileGuard::new(vec![a.clone()]));
-        assert!(!a.exists());
-
-        let mut g = FileGuard::new(vec![b.clone()]);
-        g.disarm();
-        drop(g);
-        assert!(b.exists());
+    #[test]
+    fn rate_limit_status_is_backward_compatible() {
+        let task = failed_task("task".into(), "rate limit exceeded".into(), Some(123));
+        let json = serde_json::to_value(task).unwrap();
+        assert_eq!(json["error_code"], "rate_limited");
+        assert_eq!(json["retry_after_secs"], 123);
+        let json =
+            serde_json::to_value(failed_task("task".into(), "other error".into(), None)).unwrap();
+        assert!(json.get("error_code").is_none());
+        assert!(json.get("retry_after_secs").is_none());
     }
 
     #[tokio::test(start_paused = true)]

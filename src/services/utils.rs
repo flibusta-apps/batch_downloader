@@ -1,11 +1,14 @@
 use reqwest::Response;
 use smartstring::alias::String as SmartString;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use translit::{gost779b_ru, CharsMapping, Transliterator};
 
-use std::io::SeekFrom;
+use std::io::{Seek, Write};
 
-use crate::structures::{CreateTask, ObjectType};
+use crate::{
+    config::CONFIG,
+    disk::{Lease, QuotaError, TempBook},
+    structures::{CreateTask, ObjectType},
+};
 
 use super::library_client::{get_author, get_sequence};
 
@@ -33,22 +36,43 @@ pub fn generate_token() -> String {
 
 /// Streams the response body into an anonymous temp file without blocking
 /// the async runtime. The returned file is rewound to the start.
-pub async fn response_to_tempfile(
+pub(crate) async fn response_to_tempfile(
     res: &mut Response,
-) -> Result<(std::fs::File, u64), Box<dyn std::error::Error + Send + Sync>> {
-    let mut tmp_file = tokio::fs::File::from_std(tempfile::tempfile()?);
+) -> Result<TempBook, Box<dyn std::error::Error + Send + Sync>> {
+    let max = CONFIG.max_book_bytes;
+    if res.content_length().is_some_and(|len| len > max) {
+        return Err(QuotaError::Book(max).into());
+    }
+    let mut book = tokio::task::spawn_blocking(|| -> std::io::Result<_> {
+        Ok(TempBook {
+            file: tempfile::tempfile_in(&CONFIG.data_dir)?,
+            lease: Lease::default(),
+        })
+    })
+    .await??;
 
     let mut data_size: u64 = 0;
 
     while let Some(data) = res.chunk().await? {
-        data_size += data.len() as u64;
-        tmp_file.write_all(&data).await?;
+        let len = data.len() as u64;
+        data_size = data_size
+            .checked_add(len)
+            .filter(|&size| size <= max)
+            .ok_or(QuotaError::Book(max))?;
+        book.lease.grow(len)?;
+        // Keep the file and charge together, even if the awaiting task is cancelled.
+        book = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+            book.file.write_all(&data)?;
+            Ok(book)
+        })
+        .await??;
     }
 
-    tmp_file.flush().await?;
-    tmp_file.seek(SeekFrom::Start(0)).await?;
-
-    Ok((tmp_file.into_std().await, data_size))
+    Ok(tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        book.file.rewind()?;
+        Ok(book)
+    })
+    .await??)
 }
 
 /// Maximum size of the `<left>` part of the filename in UTF-8 bytes.

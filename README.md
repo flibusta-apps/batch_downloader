@@ -37,3 +37,10 @@ are evicted and the link stops working (see `TASK_RESULT_TTL` in
 
 The task idle watchdog is derived from `CACHE_REQUEST_TIMEOUT_SECS + 60`
 seconds, so a legitimate cold fill does not exhaust the idle window.
+Disk limits (positive integers): `MAX_BOOK_BYTES` (128 MiB),
+`MAX_BOOKS_PER_TASK` (1000 eligible books), `MAX_ARCHIVE_BYTES` (2 GiB), and
+`DISK_BUDGET_BYTES` (16 GiB shared by temporary books, partial archives and
+cached results in `DATA_DIR`). A task fails with an explicit reason when a
+limit is hit; disk exhaustion refuses additional writes until space is released.
+Exhausted upstream HTTP 429 retries produce a failed task with optional JSON
+fields `error_code: "rate_limited"` and `retry_after_secs`.

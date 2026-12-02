@@ -1,4 +1,5 @@
 pub mod config;
+mod disk;
 mod instance_lock;
 pub mod services;
 pub mod structures;
@@ -58,7 +59,9 @@ async fn start_app() {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .expect("failed to bind webserver address 0.0.0.0:8080");
-    cleanup_stale_archives().await;
+    cleanup_stale_archives()
+        .await
+        .expect("could not clean stale batch artifacts in DATA_DIR");
 
     let app = get_router().await;
 
