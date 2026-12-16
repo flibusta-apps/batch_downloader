@@ -627,6 +627,62 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    /// The Prometheus layer installs a process-global recorder, so this goes
+    /// through the shared `test_router()` like every other router test.
+    #[tokio::test]
+    async fn metrics_exports_http_request_counter_for_matched_route() {
+        ensure_test_env();
+        let app = test_router().await;
+
+        // A real matched route behind the Prometheus layer; the task does not
+        // exist, so the handler itself answers 404.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/check_archive/metrics-counter-test-missing-task")
+                    .header("Authorization", "test-api-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header("Authorization", "test-api-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        let counter = body
+            .lines()
+            .find(|line| {
+                line.starts_with("axum_http_requests_total{")
+                    && line.contains(r#"endpoint="/api/check_archive/{task_id}""#)
+                    && line.contains(r#"method="GET""#)
+                    && line.contains(r#"status="404""#)
+            })
+            .unwrap_or_else(|| panic!("HTTP request counter missing in /metrics:\n{body}"));
+        let value: u64 = counter
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap_or_else(|_| panic!("unexpected counter line: {counter}"));
+        assert!(value >= 1, "unexpected counter line: {counter}");
+    }
+
     #[tokio::test]
     async fn metrics_accessible_with_bearer_api_key() {
         ensure_test_env();
